@@ -1,0 +1,267 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Email alerts when AWS WAF rules running in Count mode count more than a
+  threshold of requests. At deploy time a Lambda function finds the Count
+  mode rules in the web ACL and creates one CloudWatch alarm per rule. The
+  alarms publish to an encrypted SNS topic with an email subscription.
+
+Parameters:
+  WebACLName:
+    Type: String
+    Description: >
+      Name of the regional web ACL attached to the ALB. Every rule in it
+      that is in Count mode gets an alarm.
+    # WAF web ACL name rules: 1-128 letters, digits, '_' or '-'.
+    AllowedPattern: "^[\\w-]{1,128}$"
+    ConstraintDescription: must be the web ACL name (1-128 letters, digits, _ or -).
+  NotificationEmail:
+    Type: String
+    Default: Acompany@email.com
+    AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+  Threshold:
+    Type: Number
+    Default: 100
+    Description: Alarm when a rule's counted requests in one period exceed this value.
+  PeriodSeconds:
+    Type: Number
+    Default: 300
+    AllowedValues: [60, 300, 900, 3600]
+    Description: Length of the window the count is summed over.
+  EvaluationPeriods:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    Description: Number of consecutive breaching periods before the alarm fires.
+  RescanToken:
+    Type: String
+    Default: "1"
+    Description: >
+      Rules are read from the web ACL only when the stack is created or
+      updated with changed parameters. Change this to any new value to
+      re-read the rules without changing anything else.
+
+Resources:
+  # Customer managed key: CloudWatch alarms cannot publish to topics encrypted
+  # with the AWS managed aws/sns key.
+  AlertsKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: Encrypts the WAF count alert SNS topic
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AccountAdmin
+            Effect: Allow
+            Principal:
+              AWS: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:root
+            Action: kms:*
+            Resource: "*"
+          - Sid: AllowCloudWatchAlarms
+            Effect: Allow
+            Principal:
+              Service: cloudwatch.amazonaws.com
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey*
+            Resource: "*"
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: WAF Count Alerts
+      KmsMasterKeyId: !Ref AlertsKey
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref NotificationEmail
+
+  AlertsTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlertsTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowCloudWatchAlarmsFromThisAccount
+            Effect: Allow
+            Principal:
+              Service: cloudwatch.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref AlertsTopic
+            Condition:
+              ArnLike:
+                aws:SourceArn: !Sub arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:*
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: sns:Publish
+            Resource: !Ref AlertsTopic
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  AlarmSyncLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 30
+
+  AlarmSyncRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: alarm-sync
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: FindWebACL
+                Effect: Allow
+                Action: wafv2:ListWebACLs
+                Resource: "*"
+              - Sid: ReadWebACL
+                Effect: Allow
+                Action: wafv2:GetWebACL
+                Resource: !Sub arn:${AWS::Partition}:wafv2:${AWS::Region}:${AWS::AccountId}:regional/webacl/${WebACLName}/*
+              - Sid: ListAlarms
+                Effect: Allow
+                Action: cloudwatch:DescribeAlarms
+                Resource: "*"
+              - Sid: ManageThisStacksAlarms
+                Effect: Allow
+                Action:
+                  - cloudwatch:PutMetricAlarm
+                  - cloudwatch:DeleteAlarms
+                Resource: !Sub arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:waf-count-${WebACLName}-*
+              - Sid: WriteLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt AlarmSyncLogGroup.Arn
+
+  # Reads the web ACL and makes the set of alarms named
+  # waf-count-<web ACL>-<rule metric name> match its Count mode rules.
+  # Only alarms that publish to this stack's topic are ever deleted.
+  AlarmSyncFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: Creates CloudWatch alarms for the Count mode rules in a WAF web ACL
+      Runtime: python3.13
+      Handler: index.handler
+      Timeout: 120
+      MemorySize: 128
+      Role: !GetAtt AlarmSyncRole.Arn
+      LoggingConfig:
+        LogGroup: !Ref AlarmSyncLogGroup
+      Code:
+        ZipFile: |
+          import json, urllib.request, boto3
+          waf = boto3.client("wafv2")
+          cw = boto3.client("cloudwatch")
+
+          def send(ev, ctx, status, pid, data=None, reason=""):
+              body = json.dumps({"Status": status, "PhysicalResourceId": pid,
+                  "Reason": (reason or "See " + ctx.log_stream_name)[:1000],
+                  "StackId": ev["StackId"], "RequestId": ev["RequestId"],
+                  "LogicalResourceId": ev["LogicalResourceId"], "Data": data or {}})
+              req = urllib.request.Request(ev["ResponseURL"], data=body.encode(),
+                  method="PUT", headers={"Content-Type": ""})
+              urllib.request.urlopen(req, timeout=30)
+
+          def count_rules(name):
+              kw = {"Scope": "REGIONAL", "Limit": 100}
+              while True:
+                  page = waf.list_web_acls(**kw)
+                  for acl in page["WebACLs"]:
+                      if acl["Name"] == name:
+                          rules = waf.get_web_acl(Name=name, Scope="REGIONAL",
+                              Id=acl["Id"])["WebACL"]["Rules"]
+                          return sorted({r["VisibilityConfig"]["MetricName"] for r in rules
+                              if r["VisibilityConfig"]["CloudWatchMetricsEnabled"]
+                              and ("Count" in r.get("Action", {})
+                                   or "Count" in r.get("OverrideAction", {}))})
+                  if not page["WebACLs"] or not page.get("NextMarker"):
+                      raise ValueError(f"Web ACL {name} not found (REGIONAL scope, this region)")
+                  kw["NextMarker"] = page["NextMarker"]
+
+          def our_alarms(prefix, topic):
+              names = []
+              for page in cw.get_paginator("describe_alarms").paginate(
+                      AlarmNamePrefix=prefix, AlarmTypes=["MetricAlarm"]):
+                  names += [a["AlarmName"] for a in page["MetricAlarms"]
+                            if topic in a.get("AlarmActions", [])]
+              return names
+
+          def delete(names):
+              for i in range(0, len(names), 100):
+                  cw.delete_alarms(AlarmNames=names[i:i + 100])
+
+          def handler(ev, ctx):
+              p = ev["ResourceProperties"]
+              acl, topic = p["WebACLName"], p["TopicArn"]
+              prefix = f"waf-count-{acl}-"
+              pid = ev.get("PhysicalResourceId", prefix)
+              try:
+                  if ev["RequestType"] == "Delete":
+                      delete(our_alarms(prefix, topic))
+                      return send(ev, ctx, "SUCCESS", pid)
+                  pid = prefix
+                  rules = count_rules(acl)
+                  for m in rules:
+                      cw.put_metric_alarm(
+                          AlarmName=prefix + m,
+                          AlarmDescription=f"WAF rule {m} in web ACL {acl} counted more than "
+                              f"{p['Threshold']} requests in {p['PeriodSeconds']} seconds.",
+                          Namespace="AWS/WAFV2", MetricName="CountedRequests",
+                          Dimensions=[{"Name": "WebACL", "Value": acl},
+                                      {"Name": "Region", "Value": p["Region"]},
+                                      {"Name": "Rule", "Value": m}],
+                          Statistic="Sum", Period=int(p["PeriodSeconds"]),
+                          EvaluationPeriods=int(p["EvaluationPeriods"]),
+                          Threshold=float(p["Threshold"]),
+                          ComparisonOperator="GreaterThanThreshold",
+                          TreatMissingData="notBreaching",
+                          AlarmActions=[topic], OKActions=[topic])
+                  keep = {prefix + m for m in rules}
+                  delete([n for n in our_alarms(prefix, topic) if n not in keep])
+                  print("Monitoring:", rules)
+                  send(ev, ctx, "SUCCESS", pid, {"MonitoredRules": ",".join(rules) or "none",
+                                                 "AlarmCount": str(len(rules))})
+              except Exception as e:
+                  print("Failed:", repr(e))
+                  send(ev, ctx, "FAILED", pid, reason=str(e))
+
+  CountRuleAlarms:
+    Type: Custom::WafCountRuleAlarms
+    DependsOn: AlertsTopicPolicy
+    Properties:
+      ServiceToken: !GetAtt AlarmSyncFunction.Arn
+      ServiceTimeout: 300
+      WebACLName: !Ref WebACLName
+      TopicArn: !Ref AlertsTopic
+      Region: !Ref AWS::Region
+      Threshold: !Ref Threshold
+      PeriodSeconds: !Ref PeriodSeconds
+      EvaluationPeriods: !Ref EvaluationPeriods
+      RescanToken: !Ref RescanToken
+
+Outputs:
+  AlertsTopicArn:
+    Value: !Ref AlertsTopic
+  MonitoredRules:
+    Description: Metric names of the Count mode rules that have an alarm
+    Value: !GetAtt CountRuleAlarms.MonitoredRules
+  AlarmCount:
+    Value: !GetAtt CountRuleAlarms.AlarmCount
