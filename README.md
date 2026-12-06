@@ -78,6 +78,19 @@ The function runs only when the stack is created, updated or deleted. Rule chang
 
 To deploy from the console instead, upload `template.yaml`, enter `WebACLName`, and tick the box that allows CloudFormation to create IAM resources.
 
+### When you need deploy.sh
+
+`deploy.sh` doesn't create web ACLs. The web ACL must already exist. The script only creates or updates the alert stack for it, and it does the same thing as deploying `template.yaml` from the console.
+
+Each web ACL needs its own stack, deployed once. You only need to deploy again in these cases:
+
+| Situation | Deploy needed? |
+|---|---|
+| Stacks already exist for all your web ACLs, and no rules changed | No. The alarms keep running on their own. |
+| You created a new web ACL and want alerts for it | Yes, once: `./deploy.sh <new-web-acl-name> <region>` creates a separate stack for it. |
+| You switched a rule into or out of Count mode in an existing web ACL | Yes. Re-run `./deploy.sh` for that web ACL, or update its stack in the console and change `RescanToken`. Otherwise the alarms don't match the new rules. |
+| You want a different threshold, period or email address | Yes. Edit the values in `deploy.sh` and re-run it, or update the stack parameters in the console. |
+
 ## Parameters
 
 | Parameter | Default | Meaning |
